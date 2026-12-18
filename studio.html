@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Estudio de Voz · Banco San Ildefonso Cute</title>
+<style>
+  :root{--font:"SF Pro Display",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:var(--font);background:#efe4ce;color:#241910;padding:28px 20px 60px;
+    display:flex;justify-content:center}
+  .app{width:100%;max-width:740px;display:flex;flex-direction:column;gap:18px}
+  h1{font-size:28px;letter-spacing:-.03em}
+  .sub{color:#5e4a37;font-size:14.5px;line-height:1.45}
+  .card{background:rgba(255,253,248,.92);border:1px solid rgba(181,132,44,.32);border-radius:22px;
+    padding:24px;box-shadow:0 18px 36px -22px rgba(48,31,12,.28)}
+  .progress{height:8px;border-radius:99px;background:rgba(181,132,44,.18);overflow:hidden;margin-top:8px}
+  .progress i{display:block;height:100%;background:linear-gradient(90deg,#335b43,#d9ad4e);transition:width .3s}
+  .stage{text-align:center;display:flex;flex-direction:column;align-items:center;gap:14px;padding:12px 0}
+  .badge{font:700 12px/1 var(--font);letter-spacing:.1em;text-transform:uppercase;color:#a97822}
+  .word{font:800 46px/1.05 var(--font);letter-spacing:-.03em;color:#241910}
+  .hint{font-size:13.5px;color:#66513d}
+  .btns{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:6px}
+  button{border:0;border-radius:999px;padding:12px 22px;font:700 14px var(--font);cursor:pointer;transition:.15s}
+  button.rec{background:#cc3f39;color:#fff;box-shadow:0 10px 20px -8px rgba(204,63,57,.55)}
+  button.rec.on{background:#9b1f1a;transform:scale(1.05)}
+  button.sec{background:#f5e8cb;color:#241910;border:1px solid rgba(181,132,44,.35)}
+  button.ok{background:#248850;color:#fff}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:8px;margin-top:12px}
+  .tok{padding:8px 10px;border-radius:12px;font:600 13px/1.1 var(--font);text-align:center;cursor:pointer;
+    background:#fffdf8;border:1px solid rgba(181,132,44,.25);color:#5e4a37}
+  .tok.done{background:#e9faef;border-color:#248850;color:#17693a}
+  .tok.cur{outline:2.5px solid #b5842c;color:#241910}
+  .status{font:600 13px var(--font);color:#335b43;min-height:18px}
+</style>
+</head>
+<body>
+<div class="app">
+  <div>
+    <h1>Estudio de Voz · San Ildefonso Cute</h1>
+    <p class="sub">Graba cada palabrita cantándola con la tonadilla de los Niños de San Ildefonso (en 2 minutos terminas). Al soltar, el sistema aplica automáticamente el filtro cute de mascotita y la guarda en <code>voice_bank/</code>.</p>
+    <div class="progress"><i id="pBar" style="width:0%"></i></div>
+  </div>
+
+  <div class="card stage">
+    <div class="badge" id="stepBadge">Palabra 1 de 57</div>
+    <div class="word" id="wordTxt">Cargando…</div>
+    <div class="hint">Mantén pulsada la barra <b>ESPACIO</b> (o el botón rojo) para cantar, y suelta al terminar.</div>
+    <div class="btns">
+      <button class="rec" id="btnRec">🎙 Mantener para grabar</button>
+      <button class="sec" id="btnPrev">← Anterior</button>
+      <button class="sec" id="btnNext">Siguiente →</button>
+      <button class="ok" id="btnTestNum">▶ Probar número completo (24819)</button>
+    </div>
+    <div class="status" id="statusTxt"></div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <b>Todas las palabras del banco</b>
+      <span id="cntLbl" style="font-size:13px;color:#8a5d14;font-weight:700">0 / 57</span>
+    </div>
+    <div class="grid" id="tokGrid"></div>
+  </div>
+</div>
+
+<script>
+let TOKENS=[], idx=0, rec=null, chunks=[], recording=false;
+
+async function refresh(){
+  const r=await fetch('/api/tokens');
+  const d=await r.json();
+  TOKENS=d.tokens||[];
+  const firstMiss=TOKENS.findIndex(t=>!t.recorded);
+  if(idx>=TOKENS.length)idx=0;
+  if(firstMiss>=0 && !TOKENS[idx]?.recorded===false && chunks.length===0)idx=firstMiss;
+  draw();
+}
+
+function draw(){
+  const done=TOKENS.filter(t=>t.recorded).length;
+  document.getElementById('cntLbl').textContent=`${done} / ${TOKENS.length}`;
+  document.getElementById('pBar').style.width=(TOKENS.length?Math.round(done/TOKENS.length*100):0)+'%';
+  const cur=TOKENS[idx];
+  if(cur){
+    document.getElementById('stepBadge').textContent=`Palabra ${idx+1} de ${TOKENS.length} · ${cur.recorded?'✓ Grabada':'Pendiente'}`;
+    document.getElementById('wordTxt').textContent=cur.label;
+  }
+  const g=document.getElementById('tokGrid');g.innerHTML='';
+  TOKENS.forEach((t,i)=>{
+    const el=document.createElement('div');
+    el.className='tok'+(t.recorded?' done':'')+(i===idx?' cur':'');
+    el.textContent=(t.recorded?'✓ ':'')+t.id;
+    el.onclick=()=>{idx=i;draw()};
+    g.appendChild(el);
+  });
+}
+
+async function startRec(){
+  if(recording||!TOKENS[idx])return;
+  recording=true;
+  chunks=[];
+  const btn=document.getElementById('btnRec');
+  btn.classList.add('on');btn.textContent='● Grabando… suelta al terminar';
+  document.getElementById('statusTxt').textContent='Cantando…';
+  const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+  rec=new MediaRecorder(stream);
+  rec.ondataavailable=e=>{if(e.data.size>0)chunks.push(e.data)};
+  rec.onstop=async()=>{
+    stream.getTracks().forEach(t=>t.stop());
+    const blob=new Blob(chunks,{type:rec.mimeType||'audio/webm'});
+    const tok=TOKENS[idx].id;
+    document.getElementById('statusTxt').textContent=`Aplicando filtro cute a «${tok}»…`;
+    const resp=await fetch('/api/save-token?id='+encodeURIComponent(tok),{method:'POST',body:blob});
+    if(resp.ok){
+      TOKENS[idx].recorded=true;
+      document.getElementById('statusTxt').textContent=`✓ Guardada «${tok}» (reproduciendo versión cute…)`;
+      const a=new Audio('/api/preview-token?id='+encodeURIComponent(tok)+'&t='+Date.now());
+      a.play().catch(()=>{});
+      const nextMiss=TOKENS.findIndex((t,i)=>i>idx&&!t.recorded);
+      if(nextMiss>=0)idx=nextMiss; else if(idx<TOKENS.length-1)idx++;
+      draw();
+    }else{
+      document.getElementById('statusTxt').textContent='Error al guardar la grabación.';
+    }
+  };
+  rec.start();
+}
+
+function stopRec(){
+  if(!recording)return;
+  recording=false;
+  const btn=document.getElementById('btnRec');
+  btn.classList.remove('on');btn.textContent='🎙 Mantener para grabar';
+  if(rec&&rec.state!=='inactive')rec.stop();
+}
+
+const btn=document.getElementById('btnRec');
+btn.onmousedown=startRec; btn.onmouseup=stopRec; btn.onmouseleave=stopRec;
+btn.ontouchstart=e=>{e.preventDefault();startRec()}; btn.ontouchend=stopRec;
+document.getElementById('btnPrev').onclick=()=>{idx=(idx-1+TOKENS.length)%TOKENS.length;draw()};
+document.getElementById('btnNext').onclick=()=>{idx=(idx+1)%TOKENS.length;draw()};
+document.getElementById('btnTestNum').onclick=()=>{
+  document.getElementById('statusTxt').textContent='Cantando 24819 con tu banco cute…';
+  new Audio('/sing?n=24819&prize=1.000%20%E2%82%AC&t='+Date.now()).play().catch(()=>{});
+};
+window.addEventListener('keydown',e=>{if(e.code==='Space'&&!e.repeat){e.preventDefault();startRec()}});
+window.addEventListener('keyup',e=>{if(e.code==='Space'){e.preventDefault();stopRec()}});
+
+refresh();
+</script>
+</body>
+</html>

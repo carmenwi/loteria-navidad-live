@@ -1,0 +1,8 @@
+edge-tts>=6.1.12
+pyworld>=0.3.4
+praat-parselmouth>=0.4.5
+faster-whisper>=1.0.0
+numpy>=1.26.0
+scipy>=1.11.0
+requests>=2.31.0
+imageio-ffmpeg>=0.5.1
