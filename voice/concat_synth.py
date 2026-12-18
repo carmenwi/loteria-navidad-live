@@ -287,11 +287,15 @@ class ConcatenativeVoiceEngine:
 
         # Remate del premio («¡miiiil euuuros!»)
         if prize_tok == "premio_mil":
-            p_mil = self._pick_pro_clip("mil", ("prize_mil", "mil_largo"))
-            p_eur = self._pick_pro_clip("euros", ("prize_euros",))
-            if p_mil is None or p_eur is None:
-                return False
-            prize_wav = _crossfade_concat([p_mil, p_eur], fade_ms=26.0, sr=SR)
+            full_prize = self._pick_pro_clip("premio_mil", ("prize_mil_euros",))
+            if full_prize is not None:
+                prize_wav = full_prize
+            else:
+                p_mil = self._pick_pro_clip("mil", ("prize_mil", "mil_largo"))
+                p_eur = self._pick_pro_clip("euros", ("prize_euros",))
+                if p_mil is None or p_eur is None:
+                    return False
+                prize_wav = _crossfade_concat([p_mil, p_eur], fade_ms=26.0, sr=SR)
         else:
             return False
 
