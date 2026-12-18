@@ -14,10 +14,12 @@ Uso:
   python main.py --studio         # Solo abrir el estudio de grabación (http://127.0.0.1:8765/studio)
   python main.py --demo           # Ensayo completo con bolas simuladas + overlay en tiempo real
   python main.py --live           # Día del sorteo (22 de diciembre) en tiempo real
+  python main.py --live --api-url https://xxxx.trycloudflare.com  # Con voz neural F5-TTS en Colab Pro
 """
 
 from __future__ import annotations
 import argparse
+import asyncio
 import json
 import os
 import queue
@@ -27,7 +29,9 @@ import wave
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+import edge_tts
 import numpy as np
+import requests
 
 from etl.extractor import DemoExtractor, ElPaisExtractor
 from etl.transformer import major_to_prize_map, pad5, parse_major_podium
@@ -60,6 +64,8 @@ EXTRACTOR_LIVE = ElPaisExtractor()
 VOICE_ENGINE = ConcatenativeVoiceEngine(
     BANK_DIR, pitch_semitones=3.5, formant_shift=1.22, pro_bank_dir=PRO_BANK_DIR
 )
+SAN_ILDEFONSO_API_URL = os.environ.get("SAN_ILDEFONSO_API_URL", "").strip().rstrip("/")
+REMOTE_F5_TIMEOUT_S = 6.0
 
 
 def _broadcast_sse(payload: dict) -> None:
@@ -81,8 +87,71 @@ def _append_log(event: dict) -> None:
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
+def _try_remote_f5_api(
+    num: str,
+    prize_label: str,
+    out_wav: str,
+    api_url: str | None = None,
+    timeout: float = REMOTE_F5_TIMEOUT_S,
+) -> bool:
+    """
+    Intenta sintetizar el cántico mediante el servidor neural remoto San-Ildefonso-F5
+    (Google Colab Pro + Cloudflare Tunnel). Devuelve True si guardó un WAV válido.
+    """
+    base_url = (
+        api_url
+        if api_url is not None
+        else (SAN_ILDEFONSO_API_URL or os.environ.get("SAN_ILDEFONSO_API_URL", ""))
+    ).strip().rstrip("/")
+    if not base_url:
+        return False
+
+    endpoint = f"{base_url}/sing"
+    t0 = time.perf_counter()
+    try:
+        resp = requests.post(
+            endpoint,
+            json={"numero": num, "premio": prize_label},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            print(f"[VOICE NEURAL F5] HTTP {resp.status_code} en {endpoint}, usando fallback local.")
+            return False
+
+        wav_bytes = resp.content or b""
+        if len(wav_bytes) <= 44 or wav_bytes[:4] != b"RIFF":
+            print(f"[VOICE NEURAL F5] Respuesta WAV inválida ({len(wav_bytes)} bytes), usando fallback local.")
+            return False
+
+        out_dir = os.path.dirname(os.path.abspath(out_wav))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        tmp_wav = f"{out_wav}.tmp"
+        with open(tmp_wav, "wb") as f:
+            f.write(wav_bytes)
+        os.replace(tmp_wav, out_wav)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        header_ms = resp.headers.get("X-Inference-Ms") if getattr(resp, "headers", None) else None
+        try:
+            display_ms = float(header_ms) if header_ms is not None else elapsed_ms
+        except (TypeError, ValueError):
+            display_ms = elapsed_ms
+        print(f"[VOICE NEURAL F5] {num} generado en {display_ms:.0f} ms")
+        return True
+    except (requests.RequestException, OSError) as exc:
+        print(f"[VOICE NEURAL F5] Servidor remoto no disponible ({exc}), usando fallback local.")
+        return False
+
+
 def _synthesize_best(num: str, prize_label: str, out_wav: str) -> str:
-    """Usa el motor concatenativo en RAM (< 50 ms) si están las palabras; si no, fallback neural."""
+    """
+    Prioridad 1: API neural San-Ildefonso-F5 remota (si SAN_ILDEFONSO_API_URL / --api-url está configurado).
+    Prioridad 2: Motor concatenativo en RAM (< 50 ms) o fallback prosódico local.
+    """
+    if _try_remote_f5_api(num, prize_label, out_wav):
+        return out_wav
+
     t0 = time.perf_counter()
     if VOICE_ENGINE.synthesize_fast(num, prize_label, out_wav):
         ms = (time.perf_counter() - t0) * 1000
@@ -136,6 +205,20 @@ def _write_pcm_wav(arr: np.ndarray, path: str) -> None:
         wf.setsampwidth(2)
         wf.setframerate(SR)
         wf.writeframes(pcm16.tobytes())
+
+
+async def _tts_announcement_bytes(text: str) -> bytes:
+    voice = os.environ.get("LOTERIA_ANNOUNCE_VOICE", "es-ES-XimenaNeural")
+    comm = edge_tts.Communicate(text, voice=voice, pitch="+18Hz", rate="+4%")
+    chunks: list[bytes] = []
+    async for chunk in comm.stream():
+        if chunk.get("type") == "audio":
+            chunks.append(chunk["data"])
+    return b"".join(chunks)
+
+
+def _synthesize_announcement_mp3(text: str) -> bytes:
+    return asyncio.run(_tts_announcement_bytes(text))
 
 
 class OverlayHandler(BaseHTTPRequestHandler):
@@ -215,6 +298,21 @@ class OverlayHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             except Exception as exc:
                 print(f"[SING] Error: {exc}")
+                self._send_cors(500, "text/plain")
+
+        elif parsed.path == "/announce":
+            qs = parse_qs(parsed.query)
+            text = (qs.get("text") or [""])[0].strip()
+            if not text:
+                name = (qs.get("name") or ["alguien"])[0].strip()
+                prize = (qs.get("prize") or ["un premio"])[0].strip()
+                text = f"¡Atención! ¡Le ha tocado a {name}! ¡{prize}! ¡Enhorabuena, {name}!"
+            try:
+                mp3_data = _synthesize_announcement_mp3(text)
+                self._send_cors(200, "audio/mpeg")
+                self.wfile.write(mp3_data)
+            except Exception as exc:
+                print(f"[ANNOUNCE] Error: {exc}")
                 self._send_cors(500, "text/plain")
 
         elif parsed.path == "/studio":
@@ -308,13 +406,23 @@ def etl_loop_demo(my_numbers: list[str], interval: float = 10.0) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Lotería Live Real-Time (SSE + Síntesis Concatenativa)")
+    global SAN_ILDEFONSO_API_URL
+    parser = argparse.ArgumentParser(description="Lotería Live Real-Time (SSE + Síntesis Neural/Concatenativa)")
     parser.add_argument("--studio", action="store_true", help="Solo abrir el estudio de grabación de voz")
     parser.add_argument("--demo", action="store_true", help="Modo simulador para ensayar")
     parser.add_argument("--live", action="store_true", help="Modo sorteo real (22 de diciembre)")
     parser.add_argument("--port", type=int, default=8765, help="Puerto local HTTP (default 8765)")
+    parser.add_argument(
+        "--api-url",
+        default="",
+        help="URL pública del servidor neural San-Ildefonso-F5 (ej. https://xxxx.trycloudflare.com)",
+    )
     parser.add_argument("--mis-decimos", nargs="*", default=["24819", "07532", "51904", "88310"])
     args = parser.parse_args()
+
+    if args.api_url:
+        SAN_ILDEFONSO_API_URL = args.api_url.strip().rstrip("/")
+        os.environ["SAN_ILDEFONSO_API_URL"] = SAN_ILDEFONSO_API_URL
 
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(BANK_DIR, exist_ok=True)
@@ -325,6 +433,8 @@ def main() -> None:
     t_http.start()
     print(f"[REAL-TIME] SSE overlay : http://127.0.0.1:{args.port}/events")
     print(f"[STUDIO]    Grabar voz  : http://127.0.0.1:{args.port}/studio")
+    if SAN_ILDEFONSO_API_URL:
+        print(f"[NEURAL F5] API remota  : {SAN_ILDEFONSO_API_URL}/sing (timeout {REMOTE_F5_TIMEOUT_S:.0f}s)")
 
     try:
         if args.studio:
