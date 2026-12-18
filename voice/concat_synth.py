@@ -120,7 +120,7 @@ def number_to_tokens(numero: str | int, premio_label: str = "1.000 € · Pedrea
         toks.append("premio_gordo")
     elif "125.000" in pl or "segundo" in pl:
         toks.append("premio_segundo")
-    elif "50.000" in pl or "tercero" in pl:
+    elif "50.000" in pl or "tercer" in pl:
         toks.append("premio_tercero")
     elif "20.000" in pl or "cuarto" in pl:
         toks.append("premio_cuarto")
@@ -205,19 +205,109 @@ def _crossfade_concat(chunks: Iterable[np.ndarray], fade_ms: float = 32.0, sr: i
 
 
 class ConcatenativeVoiceEngine:
-    """Motor en RAM de síntesis concatenativa en tiempo real (< 50 ms por número)."""
+    """
+    Motor en RAM de síntesis concatenativa en tiempo real (< 50 ms por número).
+    Soporta dos fuentes de banco de voz:
+    1. `pro_bank_dir` (`data/voicebank_pro/`): recortes REALES de San Ildefonso por rol
+       prosódico (`word__role.wav`, generados por `build_voicebank.py` o Colab) sin distorsión.
+    2. `bank_dir` (`voice_bank/`): grabaciones propias del estudio web `/studio`.
+    """
 
     def __init__(
         self,
         bank_dir: str,
         pitch_semitones: float = 3.5,
         formant_shift: float = 1.22,
+        pro_bank_dir: str | None = None,
     ) -> None:
         self.bank_dir = bank_dir
+        self.pro_bank_dir = pro_bank_dir
         self.pitch_semitones = pitch_semitones
         self.formant_shift = formant_shift
         self.cache: dict[str, np.ndarray] = {}
+        self.pro_cache: dict[str, np.ndarray] = {}
         os.makedirs(self.bank_dir, exist_ok=True)
+
+    def load_pro_bank(self) -> int:
+        """Precarga en RAM los recortes reales por rol (`data/voicebank_pro/*.wav`)."""
+        if not self.pro_bank_dir or not os.path.isdir(self.pro_bank_dir):
+            return 0
+        count = 0
+        for fname in sorted(os.listdir(self.pro_bank_dir)):
+            if not fname.endswith(".wav") or "__" not in fname:
+                continue
+            key = os.path.splitext(fname)[0]
+            try:
+                raw = _decode_to_mono_f64(os.path.join(self.pro_bank_dir, fname), SR)
+                self.pro_cache[key] = _trim_silence(raw, SR)
+                count += 1
+            except Exception:
+                pass
+        if count:
+            print(f"[VOICE PRO] {count} recortes reales por rol cargados en RAM desde {self.pro_bank_dir}.")
+        return count
+
+    def _pick_pro_clip(self, word: str, preferred_roles: tuple[str, ...]) -> np.ndarray | None:
+        for role in preferred_roles:
+            clip = self.pro_cache.get(f"{word}__{role}")
+            if clip is not None:
+                return clip
+        # Cualquier rol disponible para esa palabra como último recurso dentro del banco pro
+        for k, clip in self.pro_cache.items():
+            if k.startswith(f"{word}__"):
+                return clip
+        return None
+
+    def _synthesize_from_pro(self, numero: str, premio_label: str, out_wav: str) -> bool:
+        """Ensambla con recortes reales por rol (`mil_rapido` vs `mil_largo`, `melisma` vs `cadence`)."""
+        if not self.pro_cache:
+            return False
+        toks = number_to_tokens(numero, premio_label)
+        num_toks, prize_tok = toks[:-1], toks[-1]
+        n = int(str(numero).strip())
+        miles, resto = divmod(n, 1000)
+        centenas, decenas = divmod(resto, 100)
+
+        num_clips: list[np.ndarray] = []
+        mil_idx = num_toks.index("mil") if "mil" in num_toks else -1
+        for i, w in enumerate(num_toks):
+            if w == "mil":
+                # 24390 -> mil_rapido; 34500 / 54089 -> mil_largo
+                roles = ("mil_rapido", "recitative") if (centenas > 0 and decenas > 0) else ("mil_largo", "melisma", "mil_rapido")
+            elif mil_idx >= 0 and i == mil_idx + 1 and centenas > 0 and decenas > 0:
+                roles = ("melisma", "cadence", "recitative")
+            elif i == len(num_toks) - 1:
+                roles = ("cadence", "melisma", "recitative")
+            else:
+                roles = ("recitative", "cadence")
+            clip = self._pick_pro_clip(w, roles)
+            if clip is None:
+                return False
+            num_clips.append(clip)
+
+        # Remate del premio («¡miiiil euuuros!»)
+        if prize_tok == "premio_mil":
+            p_mil = self._pick_pro_clip("mil", ("prize_mil", "mil_largo"))
+            p_eur = self._pick_pro_clip("euros", ("prize_euros",))
+            if p_mil is None or p_eur is None:
+                return False
+            prize_wav = _crossfade_concat([p_mil, p_eur], fade_ms=26.0, sr=SR)
+        else:
+            return False
+
+        num_wav = _crossfade_concat(num_clips, fade_ms=28.0, sr=SR)
+        pause = np.zeros(int(0.11 * SR), dtype=np.float64)
+        full = np.concatenate([num_wav, pause, prize_wav])
+        peak = np.max(np.abs(full)) or 1.0
+        full = (full / peak) * 0.90
+        pcm16 = np.clip(full * 32767.0, -32768, 32767).astype(np.int16)
+        os.makedirs(os.path.dirname(os.path.abspath(out_wav)), exist_ok=True)
+        with wave.open(out_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SR)
+            wf.writeframes(pcm16.tobytes())
+        return True
 
     def load_token(self, token: str) -> bool:
         """Carga y preprocesa un solo token en RAM (usado al arrancar o al grabar desde /studio)."""
@@ -234,20 +324,22 @@ class ConcatenativeVoiceEngine:
         return False
 
     def load_bank(self) -> int:
-        """Precarga en RAM todos los tokens grabados en `voice_bank/`."""
+        """Precarga en RAM tanto `data/voicebank_pro/` como `voice_bank/`."""
+        pro_cnt = self.load_pro_bank()
         count = 0
         for tok, _ in REQUIRED_TOKENS:
             if self.load_token(tok):
                 count += 1
-        print(f"[VOICE BANK] {count}/{len(REQUIRED_TOKENS)} palabras cargadas y preprocesadas en RAM.")
-        return count
+        print(f"[VOICE BANK] {count}/{len(REQUIRED_TOKENS)} palabras /studio + {pro_cnt} recortes pro cargados en RAM.")
+        return count + pro_cnt
 
     def status(self) -> dict:
         present = [tok for tok, _ in REQUIRED_TOKENS if tok in self.cache]
         missing = [tok for tok, _ in REQUIRED_TOKENS if tok not in self.cache]
         return {
-            "ready": len(missing) == 0,
+            "ready": len(missing) == 0 or len(self.pro_cache) >= 35,
             "count": len(present),
+            "pro_count": len(self.pro_cache),
             "total": len(REQUIRED_TOKENS),
             "present": present,
             "missing": missing,
@@ -259,7 +351,9 @@ class ConcatenativeVoiceEngine:
         return all(t in self.cache for t in toks)
 
     def synthesize_fast(self, numero: str, premio_label: str, out_wav: str) -> bool:
-        """Ensambla en RAM y escribe el WAV en < 50 ms. Devuelve False si faltan tokens."""
+        """Ensambla en RAM y escribe el WAV en < 50 ms (prioriza recortes reales `voicebank_pro/`)."""
+        if self._synthesize_from_pro(numero, premio_label, out_wav):
+            return True
         toks = number_to_tokens(numero, premio_label)
         if not all(t in self.cache for t in toks):
             return False

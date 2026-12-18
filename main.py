@@ -37,6 +37,7 @@ from voice.san_ildefonso_synth import synthesize_lottery_chant
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 BANK_DIR = os.path.join(BASE_DIR, "voice_bank")
+PRO_BANK_DIR = os.path.join(DATA_DIR, "voicebank_pro")
 STUDIO_HTML = os.path.join(BASE_DIR, "studio.html")
 VOICE_WAV = os.path.join(DATA_DIR, "voice.wav")
 LOG_FILE = os.path.join(DATA_DIR, "sorteo_log.jsonl")
@@ -56,7 +57,9 @@ SSE_CLIENTS: list[queue.Queue[str]] = []
 SSE_LOCK = threading.Lock()
 
 EXTRACTOR_LIVE = ElPaisExtractor()
-VOICE_ENGINE = ConcatenativeVoiceEngine(BANK_DIR, pitch_semitones=3.5, formant_shift=1.22)
+VOICE_ENGINE = ConcatenativeVoiceEngine(
+    BANK_DIR, pitch_semitones=3.5, formant_shift=1.22, pro_bank_dir=PRO_BANK_DIR
+)
 
 
 def _broadcast_sse(payload: dict) -> None:

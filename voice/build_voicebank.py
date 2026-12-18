@@ -143,11 +143,65 @@ def classify_role(word: str, prev_word: str, next_word: str, dur_s: float) -> st
     return "recitative"
 
 
+def extract_valid_chant_windows(
+    words: list[dict], max_window_s: float = 10.0
+) -> list[list[dict]]:
+    """
+    Filtro anti-comentaristas:
+    Localiza cada aparición de la palabra ancla «euros» y recorta ÚNICAMENTE los
+    últimos `max_window_s` segundos (10 s por defecto) anteriores a «euros».
+    Descarta cualquier ventana donde antes de «X euros» no se mencione un número
+    válido de lotería (garantizando que solo entren cánticos reales de San Ildefonso).
+    """
+    windows: list[list[dict]] = []
+    used_until = -1.0
+
+    for idx, item in enumerate(words):
+        if item["word"] != "euros":
+            continue
+        t_euros = item["end"]
+        t_min = max(used_until, t_euros - max_window_s)
+
+        # Recoger palabras dentro de [t_euros - 10s, t_euros]
+        cand = [w for w in words[: idx + 1] if w["start"] >= t_min and w["end"] <= t_euros + 0.35]
+        if len(cand) < 3:
+            continue
+
+        # Antes de «euros» debe haber un importe de premio («mil» o «de» en «millones de euros»)
+        prev_before_euros = cand[-2]["word"]
+        if prev_before_euros not in ("mil", "de", "cientos"):
+            continue
+
+        # Recortar desde la primera palabra numérica de la secuencia continua hacia atrás
+        # (para eliminar cualquier frase previa de un comentarista dentro de esos 10 s)
+        num_seq: list[dict] = [cand[-1], cand[-2]]
+        non_num_streak = 0
+        for w in reversed(cand[:-2]):
+            if w["word"] in VALID_NUMBER_WORDS:
+                num_seq.append(w)
+                non_num_streak = 0
+            else:
+                non_num_streak += 1
+                if non_num_streak >= 2:
+                    break
+        num_seq.reverse()
+
+        # Exigir al menos 2 palabras numéricas ANTES del importe («X euros»)
+        num_before_prize = [w for w in num_seq[:-2] if w["word"] in VALID_NUMBER_WORDS and w["word"] != "y"]
+        if len(num_before_prize) < 2:
+            continue
+
+        windows.append(num_seq)
+        used_until = t_euros
+    return windows
+
+
 def build_voicebank_from_dir(
     input_dir: str,
     out_dir: str,
     whisper_model: str = "base",
     target_hz: float = 392.0,
+    max_window_s: float = 10.0,
 ) -> dict:
     """Ejecuta el pipeline completo sobre todos los audios de `input_dir`."""
     from faster_whisper import WhisperModel
@@ -165,6 +219,7 @@ def build_voicebank_from_dir(
 
     # Guardamos la mejor toma (mayor score de claridad) para cada clave "<palabra>__<rol>"
     best_takes: dict[str, dict] = {}
+    valid_chants_count = 0
 
     with tempfile.TemporaryDirectory() as tmp:
         for src in audio_files:
@@ -204,47 +259,54 @@ def build_voicebank_from_dir(
                             "prob": float(getattr(w, "probability", 0.7)),
                         })
 
-            for i, item in enumerate(words):
-                w = item["word"]
-                if w not in VALID_NUMBER_WORDS:
-                    continue
-                dur_s = item["end"] - item["start"]
-                if dur_s < 0.08 or dur_s > 2.2:
-                    continue
+            chant_windows = extract_valid_chant_windows(words, max_window_s=max_window_s)
+            valid_chants_count += len(chant_windows)
+            print(f"[Voicebank] Ventanas válidas (<{max_window_s:.0f}s antes de 'euros' con número): {len(chant_windows)}")
 
-                prev_w = words[i - 1]["word"] if i > 0 else ""
-                next_w = words[i + 1]["word"] if i + 1 < len(words) else ""
-                role = classify_role(w, prev_w, next_w, dur_s)
+            for win in chant_windows:
+                for i, item in enumerate(win):
+                    w = item["word"]
+                    if w not in VALID_NUMBER_WORDS:
+                        continue
+                    dur_s = item["end"] - item["start"]
+                    if dur_s < 0.08 or dur_s > 2.2:
+                        continue
 
-                i0 = max(0, int((item["start"] - 0.015) * SR))
-                i1 = min(len(full_pcm), int((item["end"] + 0.025) * SR))
-                seg_pcm = full_pcm[i0:i1]
-                if len(seg_pcm) < int(0.08 * SR):
-                    continue
+                    prev_w = win[i - 1]["word"] if i > 0 else ""
+                    next_w = win[i + 1]["word"] if i + 1 < len(win) else ""
+                    role = classify_role(w, prev_w, next_w, dur_s)
 
-                rms = float(np.sqrt(np.mean(seg_pcm ** 2)))
-                if rms < 0.015:
-                    continue
+                    i0 = max(0, int((item["start"] - 0.015) * SR))
+                    i1 = min(len(full_pcm), int((item["end"] + 0.025) * SR))
+                    seg_pcm = full_pcm[i0:i1]
+                    if len(seg_pcm) < int(0.08 * SR):
+                        continue
 
-                tuned_pcm, voiced_ratio = _normalize_pitch_praat(seg_pcm, target_hz=target_hz)
-                score = item["prob"] * 0.55 + voiced_ratio * 0.35 + min(rms * 4.0, 0.10)
+                    rms = float(np.sqrt(np.mean(seg_pcm ** 2)))
+                    if rms < 0.015:
+                        continue
 
-                key = f"{w}__{role}"
-                if key not in best_takes or score > best_takes[key]["score"]:
-                    out_wav = os.path.join(out_dir, f"{key}.wav")
-                    _save_wav_float(tuned_pcm, out_wav)
-                    best_takes[key] = {
-                        "word": w,
-                        "role": role,
-                        "file": f"{key}.wav",
-                        "dur_s": round(len(tuned_pcm) / SR, 3),
-                        "score": round(score, 3),
-                        "source": Path(src).name,
-                    }
+                    tuned_pcm, voiced_ratio = _normalize_pitch_praat(seg_pcm, target_hz=target_hz)
+                    score = item["prob"] * 0.55 + voiced_ratio * 0.35 + min(rms * 4.0, 0.10)
+
+                    key = f"{w}__{role}"
+                    if key not in best_takes or score > best_takes[key]["score"]:
+                        out_wav = os.path.join(out_dir, f"{key}.wav")
+                        _save_wav_float(tuned_pcm, out_wav)
+                        best_takes[key] = {
+                            "word": w,
+                            "role": role,
+                            "file": f"{key}.wav",
+                            "dur_s": round(len(tuned_pcm) / SR, 3),
+                            "score": round(score, 3),
+                            "source": Path(src).name,
+                        }
 
     manifest = {
         "target_hz": target_hz,
         "sample_rate": SR,
+        "max_window_s": max_window_s,
+        "valid_chant_windows": valid_chants_count,
         "total_clips": len(best_takes),
         "clips": best_takes,
     }

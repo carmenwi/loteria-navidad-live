@@ -203,5 +203,28 @@ class TestSanIldefonsoProsody(unittest.TestCase):
         self.assertEqual(tagged[1].role, "prize_lo")
 
 
+class TestChantWindowFilter(unittest.TestCase):
+    def test_keeps_valid_chant_and_rejects_commentary(self) -> None:
+        from voice.build_voicebank import extract_valid_chant_windows
+
+        stream = [
+            # Comentarista hablando de euros SIN número previo -> debe descartarse
+            {"word": "hoy", "start": 1.0, "end": 1.2, "prob": 0.9},
+            {"word": "reparten", "start": 1.3, "end": 1.6, "prob": 0.9},
+            {"word": "mil", "start": 1.7, "end": 1.9, "prob": 0.9},
+            {"word": "euros", "start": 2.0, "end": 2.4, "prob": 0.9},
+            # Cántico real < 10 s antes de «mil euros» -> debe conservarse
+            {"word": "veinticuatro", "start": 20.0, "end": 20.6, "prob": 0.95},
+            {"word": "mil", "start": 20.7, "end": 20.9, "prob": 0.95},
+            {"word": "trescientos", "start": 21.0, "end": 21.8, "prob": 0.95},
+            {"word": "noventa", "start": 21.9, "end": 22.5, "prob": 0.95},
+            {"word": "mil", "start": 22.7, "end": 23.4, "prob": 0.95},
+            {"word": "euros", "start": 23.5, "end": 24.4, "prob": 0.95},
+        ]
+        wins = extract_valid_chant_windows(stream, max_window_s=10.0)
+        self.assertEqual(len(wins), 1)
+        self.assertEqual([w["word"] for w in wins[0]], ["veinticuatro", "mil", "trescientos", "noventa", "mil", "euros"])
+
+
 if __name__ == "__main__":
     unittest.main()
