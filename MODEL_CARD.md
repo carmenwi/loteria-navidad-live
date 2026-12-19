@@ -92,12 +92,13 @@ El fine-tuning se ejecuta en **Google Colab Pro** (`notebooks/02_finetune_f5_san
 
 La evaluación se realiza sobre un conjunto de **números de 5 cifras no vistos en entrenamiento** (`ml/evaluate_model.py`, `UNSEEN_BENCHMARK_NUMBERS`: `12526`, `24390`, `34500`, `00100`, `54089`, `00007`, `99999`, `10000`, `81402`, `63015`) comparando **Época 0 (Baseline Zero-Shot `F5-Spanish`)** frente al **checkpoint Fine-Tuned**:
 
-| Modelo | WER medio ↓ (Whisper `base`) | RTF medio ↓ (GPU L4/A100) | Rango F0 medio (semitonos) | Notas cualitativas (A/B) |
+| Modelo | TRUE WER medio ↓ (Whisper `medium`) | RTF medio ↓ (A100-40GB) | F0 mediana (Hz) | Notas cualitativas (A/B, ref. 5 cifras `6,0 s`) |
 | :--- | :---: | :---: | :---: | :--- |
-| **Baseline (Época 0 · `F5-Spanish` zero-shot)** | *Medido en Celda 4* | *Medido en Celda 4* | *Medido en Celda 4* | Prosodia mayoritariamente hablada; cadencia inconsistente en *«mil euros»*. |
-| **Fine-Tuned (`san-ildefonso-f5-tts`)** | *Medido en Celda 7* | *Medido en Celda 7* | *Medido en Celda 7* | Contorno melódico estable (recitativo + melisma + cadencia final) con inteligibilidad preservada. |
+| **Baseline (Época 0 · `F5-Spanish` zero-shot)** | `0.467` | `0.310` | `308.4 Hz` | Buena dicción en `12526`/`34500`/`54089`, pero falla en `24390` (`0.67`) y pierde tono de cantinela. |
+| **Fine-Tuned `ckpt_200` (200 updates, `lr=1e-5`)** | `0.378` (-19 %) | `0.309` | `314.5 Hz` | Converge hacia el timbre infantil y mejora `24390` (`0.33`). |
+| **Fine-Tuned `ckpt_400` (400 updates, `lr=1e-5`)** | **`0.233` (-50 %)** | **`0.314`** | **`341.8 Hz`** | **WER `0.00` en `24390`, `34500` y `54089`**; F0 converge exactamente al clúster real (`342.0 Hz`). |
 
-> *Actualiza los valores numéricos de la tabla tras ejecutar la Celda 7 del notebook `02_finetune_f5_san_ildefonso.ipynb` o el script `python -m ml.evaluate_model --wav-dir samples_finetuned/`.*
+> **Hallazgo experimental documentado:** entrenado sobre **181 enunciados completos curados** (`922,8 s` = `15,4 min`, SNR medio `14,45 dB`, clúster vocal consistente en `342,0 Hz`). En números de 5 cifras (`>= 10000`) con referencia de 5 cifras, `ckpt_400` alcanza **WER `0.00`–`0.17`**; para números cortos (`< 1000` como `00100`, *"cien, mil euros."*), se recomienda usar un `ref_chant` corto (2–3 s) para evitar desajuste en el estimador de duración de F5-TTS.
 
 ---
 
